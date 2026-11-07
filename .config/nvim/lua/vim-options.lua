@@ -1,4 +1,3 @@
--- Basic editor options
 vim.opt.softtabstop = 4
 vim.opt.shiftwidth = 4
 vim.opt.expandtab = true
@@ -19,7 +18,6 @@ vim.api.nvim_create_autocmd("BufEnter", {
 
 vim.g.mapleader = " "
 
--- Diagnostics toggle
 local function ToggleDiagnostics()
     local enabled = vim.diagnostic.is_enabled()
 
@@ -38,7 +36,6 @@ vim.keymap.set("n", "<leader>dn", ToggleDiagnostics, {
     desc = "Toggle diagnostics",
 })
 
--- Show full diagnostics for current line
 vim.keymap.set("n", "<leader>e", function()
     vim.diagnostic.open_float(nil, {
         focus = false,
@@ -50,14 +47,12 @@ end, {
     desc = "Line diagnostics",
 })
 
--- Neotree toggle
 vim.keymap.set("n", "<leader>tt", "<cmd>Neotree toggle<CR>", {
     noremap = true,
     silent = true,
     desc = "Toggle Neotree",
 })
 
--- tmux-vim navigator hotkeys
 vim.keymap.set("n", "<C-h>", "<cmd>TmuxNavigateLeft<CR>", {
     noremap = true,
     silent = true,
@@ -82,7 +77,6 @@ vim.keymap.set("n", "<C-l>", "<cmd>TmuxNavigateRight<CR>", {
     desc = "Navigate right",
 })
 
--- LSP hotkeys
 vim.keymap.set("n", "K", vim.lsp.buf.hover, {
     noremap = true,
     silent = true,
@@ -131,7 +125,6 @@ vim.keymap.set("n", "<leader>rn", vim.lsp.buf.rename, {
     desc = "LSP rename",
 })
 
--- clang-format current buffer
 vim.keymap.set("n", "<leader>cf", function()
     local buf = vim.api.nvim_get_current_buf()
     local clients = vim.lsp.get_clients({ bufnr = buf, name = "clangd" })

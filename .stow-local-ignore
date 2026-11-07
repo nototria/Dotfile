@@ -1,6 +1,5 @@
-requirements\.txt
-install\.sh
-zplugin_requirement\.txt
-README\.md
-\.git
-\.gitignore
+^/(?!\.zshrc$|\.tmux\.conf$|\.config(?:/|$)).+
+^/\.config/(?!nvim(?:/|$)|alacritty(?:/|$)).+
+lazy-lock\.json
+.*\.bak
+.*\.sw[op]

@@ -6,3 +6,4 @@ README.md
 .config/procps
 .config/QtProject.conf
 .config/Ripes/
+__pycache__/

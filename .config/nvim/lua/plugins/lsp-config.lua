@@ -12,7 +12,6 @@ return {
             local capabilities = require("cmp_nvim_lsp").default_capabilities()
             capabilities.textDocument.completion.completionItem.snippetSupport = true
 
-            -- Global default config for all LSP clients
             vim.lsp.config("*", {
                 capabilities = capabilities,
             })
@@ -38,7 +37,6 @@ return {
                 },
             })
 
-            -- Lua
             vim.lsp.config("lua_ls", {
                 settings = {
                     Lua = {
@@ -49,10 +47,8 @@ return {
                 },
             })
 
-            -- SystemVerilog
             vim.lsp.config("svlangserver", {})
 
-            -- C / C++
             vim.lsp.config("clangd", {
                 cmd = {
                     "clangd",
@@ -65,7 +61,6 @@ return {
                 },
             })
 
-            -- Python
             vim.lsp.config("pyright", {
                 settings = {
                     python = {
@@ -82,10 +77,8 @@ return {
                 },
             })
 
-            -- R
             vim.lsp.config("r_language_server", {})
 
-            -- mason-lspconfig v2 automatically enables installed servers by default
             require("mason-lspconfig").setup({
                 ensure_installed = {
                     "lua_ls",
@@ -97,7 +90,6 @@ return {
             })
 
             -- Enable R manually if it is installed outside Mason.
-            -- If Mason supports it in your setup, you can instead add it to ensure_installed.
             vim.lsp.enable("r_language_server")
         end,
     },

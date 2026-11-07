@@ -1,345 +1,280 @@
 #!/usr/bin/env bash
-set -euo pipefail
-
-LOG_FILE="${HOME}/install.log"
-exec > >(tee -i "$LOG_FILE") 2>&1
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 DOTFILES_DIR="${DOTFILES_DIR:-$SCRIPT_DIR}"
-
+INSTALL_HOME="$HOME"
 OS="$(uname -s)"
 ARCH="$(uname -m)"
 
 msg() { printf '%s\n' "$*"; }
-die() { msg "ERROR: $*"; exit 1; }
-
+die() { msg "ERROR: $*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
-is_linux() { [[ "$OS" == "Linux" ]]; }
-is_macos() { [[ "$OS" == "Darwin" ]]; }
-
-ensure_sudo() {
-  if is_linux; then
-    if ! have sudo; then die "sudo not found"; fi
+run_as_root() {
+  if [[ "$EUID" -eq 0 ]]; then
+    "$@"
+  else
+    have sudo || die "sudo is required to install system packages."
+    sudo "$@"
   fi
 }
 
-apt_update_once() {
-  # avoid repeating update for every package
-  if [[ "${_APT_UPDATED:-0}" == "1" ]]; then return; fi
-  sudo apt-get update -y
-  _APT_UPDATED=1
+download() {
+  curl --fail --location --silent --show-error --retry 3 --connect-timeout 30 \
+    --output "$2" "$1"
+}
+
+detect_platform() {
+  case "$OS" in
+    Linux) PLATFORM=linux ;;
+    Darwin) PLATFORM=macos ;;
+    *) die "Unsupported OS: $OS (expected Linux or macOS)." ;;
+  esac
+  case "$ARCH" in
+    x86_64|amd64) CPU=x86_64 ;;
+    aarch64|arm64) CPU=arm64 ;;
+    *) die "Unsupported architecture: $ARCH (expected x86_64 or arm64)." ;;
+  esac
+}
+
+setup_package_manager() {
+  if [[ "$OS" == Darwin ]]; then
+    if ! have brew; then
+      if [[ -x /opt/homebrew/bin/brew ]]; then
+        eval "$(/opt/homebrew/bin/brew shellenv)"
+      elif [[ -x /usr/local/bin/brew ]]; then
+        eval "$(/usr/local/bin/brew shellenv)"
+      else
+        download https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh "$WORK_DIR/homebrew.sh"
+        /bin/bash "$WORK_DIR/homebrew.sh"
+        if [[ -x /opt/homebrew/bin/brew ]]; then
+          eval "$(/opt/homebrew/bin/brew shellenv)"
+        elif [[ -x /usr/local/bin/brew ]]; then
+          eval "$(/usr/local/bin/brew shellenv)"
+        fi
+      fi
+    fi
+    have brew || die "Homebrew installation failed."
+    PACKAGE_MANAGER=brew
+  elif have apt-get; then
+    PACKAGE_MANAGER=apt
+  elif have pacman; then
+    PACKAGE_MANAGER=pacman
+  elif have dnf; then
+    PACKAGE_MANAGER=dnf
+  else
+    die "Unsupported Linux package manager (expected apt-get, pacman, or dnf)."
+  fi
 }
 
 install_package() {
   local pkg="$1"
   msg "Installing package: $pkg"
-
-  if is_linux; then
-    if have pacman; then
-      sudo pacman -S --noconfirm --needed "$pkg"
-    elif have apt-get; then
-      apt_update_once
-      sudo apt-get install -y "$pkg"
-    else
-      die "Unsupported Linux distro. Install '$pkg' manually."
-    fi
-  elif is_macos; then
-    if ! have brew; then
-      msg "Homebrew not found. Installing Homebrew..."
-      /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-      # shellenv for current run
-      if [[ -x /opt/homebrew/bin/brew ]]; then
-        eval "$(/opt/homebrew/bin/brew shellenv)"
-      elif [[ -x /usr/local/bin/brew ]]; then
-        eval "$(/usr/local/bin/brew shellenv)"
+  case "$PACKAGE_MANAGER" in
+    apt)
+      if [[ "${_APT_UPDATED:-0}" != 1 ]]; then
+        run_as_root apt-get update
+        _APT_UPDATED=1
       fi
-    fi
-    brew install "$pkg" || true
-  else
-    die "Unsupported OS: $OS"
+      run_as_root apt-get install -y "$pkg"
+      ;;
+    pacman) run_as_root pacman -S --noconfirm --needed "$pkg" ;;
+    dnf) run_as_root dnf install -y "$pkg" ;;
+    brew)
+      [[ "$pkg" != npm ]] || pkg=node
+      if ! brew list --formula "$pkg" >/dev/null 2>&1; then
+        brew install "$pkg"
+      fi
+      ;;
+    *) die "Package manager has not been initialized." ;;
+  esac
+}
+
+read_list() {
+  local line
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%%#*}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [[ -z "$line" ]] || printf '%s\n' "$line"
+  done < "$1"
+}
+
+ensure_dependencies() {
+  local pkg req="$DOTFILES_DIR/requirements.txt"
+  [[ -f "$req" ]] || die "Missing $req"
+  while IFS= read -r pkg; do
+    install_package "$pkg"
+  done < <(read_list "$req")
+
+  case "$PACKAGE_MANAGER" in
+    apt) install_package build-essential ;;
+    pacman) install_package base-devel ;;
+    dnf)
+      install_package gcc
+      install_package gcc-c++
+      install_package make
+      ;;
+    brew) xcrun --find clang >/dev/null ;;
+  esac
+  if [[ "$OS" == Linux ]]; then
+    install_package fontconfig
   fi
 }
 
-ensure_dependencies_file() {
-  local req="${DOTFILES_DIR}/requirements.txt"
-  if [[ -f "$req" ]]; then
-    msg "Installing packages from requirements.txt..."
-    while IFS= read -r pkg; do
-      [[ -z "$pkg" ]] && continue
-      [[ "$pkg" =~ ^# ]] && continue
-      install_package "$pkg"
-    done < "$req"
+download_release_asset() {
+  local repo="$1" version="$2" asset="$3" destination="$4"
+  local endpoint=latest metadata url digest actual
+  [[ "$version" == latest ]] || endpoint="tags/$version"
+  metadata="$(mktemp "$WORK_DIR/release.XXXXXX")"
+  download "https://api.github.com/repos/$repo/releases/$endpoint" "$metadata"
+  url="$(jq -er --arg name "$asset" '.assets[] | select(.name == $name) | .browser_download_url' "$metadata")" \
+    || die "Release $version has no download for $asset."
+  digest="$(jq -er --arg name "$asset" '.assets[] | select(.name == $name) | .digest' "$metadata")" \
+    || die "No SHA-256 digest for $asset. Use a recent release."
+  [[ "$digest" =~ ^sha256:[[:xdigit:]]{64}$ ]] || die "No SHA-256 digest for $asset. Use a recent release."
+  download "$url" "$destination"
+  if have sha256sum; then
+    actual="$(sha256sum "$destination")"
   else
-    msg "requirements.txt not found. Skipping."
+    actual="$(shasum -a 256 "$destination")"
   fi
+  [[ "${actual%% *}" == "${digest#sha256:}" ]] || die "Checksum mismatch for $asset."
 }
 
-backup_file_once() {
-  local f="$1"
-  if [[ -f "$f" && ! -f "${f}.bak" ]]; then
-    msg "Backing up $f -> ${f}.bak"
-    cp -a "$f" "${f}.bak"
-  fi
-}
+install_neovim() (
+  local asset="nvim-$PLATFORM-$CPU" staging link
+  mkdir -p "$INSTALL_HOME/.local/bin" "$INSTALL_HOME/.local/opt"
+  [[ ! -d "$INSTALL_HOME/.local/bin/nvim" ]] || die "$INSTALL_HOME/.local/bin/nvim is a directory. Move it before installing."
+  staging="$(mktemp -d "$INSTALL_HOME/.local/opt/nvim.XXXXXX")"
+  # Retain the old installation until the replacement has passed its runtime check.
+  trap 'rm -rf -- "$staging"' EXIT
+  download_release_asset neovim/neovim "${NVIM_VERSION:-latest}" "$asset.tar.gz" "$staging/nvim.tar.gz"
+  tar -xzf "$staging/nvim.tar.gz" -C "$staging"
+  "$staging/$asset/bin/nvim" --version
+  rm -- "$staging/nvim.tar.gz"
+  link="$(mktemp -d "$INSTALL_HOME/.local/bin/.nvim-link.XXXXXX")"
+  trap 'rm -rf -- "$staging" "$link"' EXIT
+  ln -s "$staging/$asset/bin/nvim" "$link/nvim"
+  mv -f "$link/nvim" "$INSTALL_HOME/.local/bin/nvim"
+  trap 'rm -rf -- "$link"' EXIT
+  msg "Neovim installed at $INSTALL_HOME/.local/bin/nvim"
+)
 
-install_oh_my_zsh() {
-  if [[ ! -d "${HOME}/.oh-my-zsh" ]]; then
-    msg "Installing Oh My Zsh..."
-    git clone https://github.com/ohmyzsh/ohmyzsh.git "${HOME}/.oh-my-zsh"
+install_tree_sitter() (
+  local staging tree_cpu="$CPU"
+  [[ "$tree_cpu" != x86_64 ]] || tree_cpu=x64
+  staging="$(mktemp -d "$INSTALL_HOME/.local/bin/.tree-sitter.XXXXXX")"
+  trap 'rm -rf -- "$staging"' EXIT
+  download_release_asset tree-sitter/tree-sitter "${TREE_SITTER_VERSION:-latest}" \
+    "tree-sitter-$PLATFORM-$tree_cpu.gz" "$staging/tree-sitter.gz"
+  gzip -dc "$staging/tree-sitter.gz" > "$staging/tree-sitter"
+  chmod +x "$staging/tree-sitter"
+  "$staging/tree-sitter" --version
+  [[ ! -d "$INSTALL_HOME/.local/bin/tree-sitter" ]] || die "$INSTALL_HOME/.local/bin/tree-sitter is a directory."
+  mv -f "$staging/tree-sitter" "$INSTALL_HOME/.local/bin/tree-sitter"
+)
+
+clone_if_missing() {
+  local repo="$1" destination="$2"
+  if [[ -d "$destination/.git" ]]; then
+    msg "Already installed: $destination"
+  elif [[ -e "$destination" || -L "$destination" ]]; then
+    die "$destination exists but is not a Git checkout. Move it before retrying."
   else
-    msg "Oh My Zsh already installed."
+    mkdir -p "$(dirname "$destination")"
+    git clone --depth 1 "$repo" "$destination"
   fi
 }
 
 install_zsh_plugins() {
-  local plugin_list="${DOTFILES_DIR}/zplugin_requirement.txt"
-  if [[ -f "$plugin_list" ]]; then
-    msg "Installing Zsh plugins..."
-    while IFS= read -r plugin; do
-      [[ -z "$plugin" ]] && continue
-      [[ "$plugin" =~ ^# ]] && continue
-      local name
-      name="$(basename "$plugin" .git)"
-      local plugin_dir="${ZSH_CUSTOM:-${HOME}/.oh-my-zsh/custom}/plugins/${name}"
-      if [[ ! -d "$plugin_dir" ]]; then
-        msg "Installing $plugin..."
-        git clone "$plugin" "$plugin_dir"
-      else
-        msg "Plugin $name already installed."
-      fi
-    done < "$plugin_list"
-  else
-    msg "zplugin_requirement.txt not found. Skipping."
-  fi
+  local plugin name plugin_list="$DOTFILES_DIR/zplugin_requirement.txt"
+  [[ -f "$plugin_list" ]] || die "Missing $plugin_list"
+  while IFS= read -r plugin; do
+    name="${plugin##*/}"
+    name="${name%.git}"
+    clone_if_missing "$plugin" "${ZSH_CUSTOM:-$INSTALL_HOME/.oh-my-zsh/custom}/plugins/$name"
+  done < <(read_list "$plugin_list")
 }
 
 install_fzf() {
-  if [[ ! -d "${HOME}/.fzf" ]]; then
-    msg "Installing fzf..."
-    git clone --depth 1 https://github.com/junegunn/fzf.git "${HOME}/.fzf"
-    "${HOME}/.fzf/install" --all
-  else
-    msg "fzf already installed."
-  fi
-}
-
-install_tpm() {
-  local tpm_dir="${HOME}/.tmux/plugins/tpm"
-  if [[ -d "$tpm_dir" ]]; then
-    msg "TPM already installed at $tpm_dir"
-  else
-    msg "Installing TPM..."
-    git clone https://github.com/tmux-plugins/tpm "$tpm_dir"
-  fi
-}
-
-ensure_local_bin_on_path() {
-  mkdir -p "${HOME}/.local/bin"
-  # add to zshrc if missing
-  local zshrc="${HOME}/.zshrc"
-  backup_file_once "$zshrc"
-  if [[ -f "$zshrc" ]]; then
-    if ! grep -q 'export PATH="$HOME/.local/bin:$PATH"' "$zshrc"; then
-      printf '\nexport PATH="$HOME/.local/bin:$PATH"\n' >> "$zshrc"
-    fi
-  else
-    printf 'export PATH="$HOME/.local/bin:$PATH"\n' > "$zshrc"
-  fi
-  export PATH="${HOME}/.local/bin:${PATH}"
-}
-
-install_neovim() {
-  msg "Installing Neovim..."
-
-  if is_linux; then
-    ensure_sudo
-    ensure_local_bin_on_path
-
-    # AppImage prerequisites (Ubuntu typically needs libfuse2; fontconfig for fc-cache)
-    if have apt-get; then
-      install_package "curl"
-      install_package "ca-certificates"
-      install_package "libfuse2" || true
-    fi
-
-    local asset=""
-    case "$ARCH" in
-      x86_64|amd64) asset="nvim-linux-x86_64.appimage" ;;
-      aarch64|arm64) asset="nvim-linux-arm64.appimage" ;;
-      *)
-        die "Unsupported Linux arch for AppImage: $ARCH"
-        ;;
-    esac
-
-    local url="https://github.com/neovim/neovim/releases/latest/download/${asset}"
-    local tmp
-    tmp="$(mktemp -d)"
-    local app="${tmp}/${asset}"
-
-    msg "Downloading ${asset} ..."
-    curl -fL --retry 3 --retry-delay 1 -o "$app" "$url"
-
-    # sanity check: AppImage should be big and executable
-    local sz
-    sz="$(wc -c <"$app" | tr -d ' ')"
-    if [[ "$sz" -lt 1000000 ]]; then
-      die "Downloaded file too small (${sz} bytes). Check network / GitHub access."
-    fi
-
-    chmod +x "$app"
-
-    # If FUSE is missing, fall back to extract mode
-    if "$app" --version >/dev/null 2>&1; then
-      msg "AppImage runs. Installing to ~/.local/bin/nvim"
-      mv -f "$app" "${HOME}/.local/bin/nvim"
-      chmod +x "${HOME}/.local/bin/nvim"
-    else
-      msg "AppImage failed to run (likely FUSE). Using --appimage-extract fallback..."
-      (cd "$tmp" && "./${asset}" --appimage-extract >/dev/null)
-      rm -f "$app"
-
-      local dest="${HOME}/.local/opt/nvim-appimage"
-      rm -rf "$dest"
-      mv "${tmp}/squashfs-root" "$dest"
-      ln -sf "${dest}/AppRun" "${HOME}/.local/bin/nvim"
-    fi
-
-    rm -rf "$tmp"
-    msg "Neovim installed: $(command -v nvim)"
-    nvim --version | head -n 2 || true
-
-  elif is_macos; then
-    # AppImage doesn't apply on macOS; use official Homebrew path.
-    # Neovim docs list macOS install methods under Homebrew. :contentReference[oaicite:3]{index=3}
-    install_package "neovim"
-    msg "Neovim installed: $(command -v nvim)"
-    nvim --version | head -n 2 || true
-
-  else
-    die "Unsupported OS: $OS"
-  fi
+  clone_if_missing https://github.com/junegunn/fzf.git "$INSTALL_HOME/.fzf"
+  "$INSTALL_HOME/.fzf/install" --key-bindings --completion --no-update-rc --no-bash --no-fish
 }
 
 install_nerd_fonts() {
-  msg "Installing Nerd Fonts..."
-
-  if is_macos; then
-    # simplest cross-platform path: brew cask fonts (requires tapping fonts)
-    install_package "fontconfig" || true
-    if have brew; then
-      brew tap homebrew/cask-fonts >/dev/null 2>&1 || true
-      brew install --cask font-jetbrains-mono-nerd-font || true
-      brew install --cask font-meslo-lg-nerd-font || true
-    else
-      msg "brew not available; skipping fonts on macOS."
-    fi
-    return
+  local font fonts_dir
+  if [[ "$OS" == Darwin ]]; then
+    fonts_dir="$INSTALL_HOME/Library/Fonts"
+  else
+    fonts_dir="${XDG_DATA_HOME:-$INSTALL_HOME/.local/share}/fonts"
   fi
-
-  # Linux: download from Nerd Fonts GitHub release
-  install_package "jq" || true
-  install_package "unzip" || true
-  install_package "wget" || true
-  install_package "fontconfig" || true
-
-  local fonts=("JetBrainsMono" "Meslo")
-  local tag
-  tag="$(curl -fsSL 'https://api.github.com/repos/ryanoasis/nerd-fonts/releases/latest' | jq -r '.tag_name')"
-  [[ -z "$tag" || "$tag" == "null" ]] && die "Failed to get Nerd Fonts latest tag"
-
-  local fonts_dir="${HOME}/.local/share/fonts"
-  mkdir -p "$fonts_dir"
-
-  for font in "${fonts[@]}"; do
-    if ls "$fonts_dir" | grep -qi "${font}.*\.ttf"; then
-      msg "$font already present."
+  for font in JetBrainsMono Meslo; do
+    if [[ -f "$fonts_dir/$font/.dotfiles-installed" ]]; then
       continue
     fi
-    msg "Installing $font ($tag)..."
-    local zip="${font}.zip"
-    wget -q "https://github.com/ryanoasis/nerd-fonts/releases/download/${tag}/${zip}" -O "$zip"
-    unzip -o -q "$zip" -d "$fonts_dir"
-    rm -f "$zip"
+    download "https://github.com/ryanoasis/nerd-fonts/releases/latest/download/$font.zip" "$WORK_DIR/$font.zip"
+    mkdir -p "$fonts_dir/$font"
+    unzip -oq "$WORK_DIR/$font.zip" -d "$fonts_dir/$font"
+    touch "$fonts_dir/$font/.dotfiles-installed"
   done
-
-  if have fc-cache; then
-    fc-cache -fv
-  else
-    msg "fc-cache not found; skipping font cache refresh."
+  if [[ "$OS" == Linux ]]; then
+    fc-cache -f "$fonts_dir"
   fi
 }
 
 stow_dotfiles() {
-  install_package "stow" || true
-
-  msg "Stowing dotfiles from: $DOTFILES_DIR"
-  cd "$DOTFILES_DIR"
-
-  # Stow each top-level directory as a package (safer than `stow .`)
-  # skips .git and hidden dirs
-  local pkgs=()
-  while IFS= read -r d; do
-    pkgs+=("$d")
-  done < <(find . -maxdepth 1 -mindepth 1 -type d -printf '%f\n' | grep -vE '^\.' || true)
-
-  if [[ "${#pkgs[@]}" -eq 0 ]]; then
-    msg "No stow packages found in $DOTFILES_DIR (expected directories like nvim/, zsh/, tmux/). Skipping stow."
-    return
-  fi
-
-  # Restow: updates symlinks without deleting your $HOME files.
-  stow -t "$HOME" -R "${pkgs[@]}"
+  # Avoid folding ~/.config into a symlink that captures unrelated application data.
+  stow --dir="$DOTFILES_DIR" --target="$INSTALL_HOME" --no-folding "$@" --stow .
 }
 
 change_shell_to_zsh() {
-  # keep it non-interactive by default; allow opt-in via CHANGE_SHELL=1
-  if [[ "${CHANGE_SHELL:-0}" != "1" ]]; then
-    msg "Skipping chsh (set CHANGE_SHELL=1 to enable)."
-    return
+  [[ "${CHANGE_SHELL:-0}" == 1 ]] || return 0
+  local shell_path username current_shell
+  shell_path="$(command -v zsh)"
+  username="$(id -un)"
+  if [[ "$OS" == Linux ]]; then
+    current_shell="$(getent passwd "$username" | cut -d: -f7)"
+  else
+    current_shell="$(dscl . -read "/Users/$username" UserShell | awk '{print $2}')"
   fi
-
-  if ! have zsh; then
-    install_package "zsh"
-  fi
-
-  if is_linux; then
-    local current_shell
-    current_shell="$(getent passwd "$(whoami)" | cut -d: -f7 || true)"
-    if [[ "$current_shell" == "$(command -v zsh)" ]]; then
-      msg "Default shell already zsh."
-      return
-    fi
-  fi
-
-  msg "Changing default shell to zsh..."
-  chsh -s "$(command -v zsh)" "$(whoami)" || true
-  msg "Done. Restart terminal to take effect."
+  [[ "$current_shell" != "$shell_path" ]] || return 0
+  grep -Fxq "$shell_path" /etc/shells || die "$shell_path must be registered in /etc/shells before running chsh."
+  chsh -s "$shell_path" "$username"
 }
 
 main() {
-  msg "Starting installation script at $(date)..."
-  msg "OS=$OS ARCH=$ARCH DOTFILES_DIR=$DOTFILES_DIR"
+  [[ "$#" -eq 0 ]] || die "Usage: bash install.sh (see README.md for environment options)."
+  detect_platform
+  DOTFILES_DIR="$(cd -- "$DOTFILES_DIR" && pwd)"
+  [[ -f "$DOTFILES_DIR/.stow-local-ignore" ]] || die "Missing .stow-local-ignore in $DOTFILES_DIR"
+  LOG_FILE="${LOG_FILE:-$INSTALL_HOME/install.log}"
+  : >> "$LOG_FILE"
+  exec > >(tee -a "$LOG_FILE") 2>&1
+  WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/dotfiles-install.XXXXXX")"
+  trap 'rm -rf -- "$WORK_DIR"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  msg "Installing dotfiles: OS=$OS ARCH=$ARCH DOTFILES_DIR=$DOTFILES_DIR"
 
-  ensure_dependencies_file
-
+  setup_package_manager
+  ensure_dependencies
+  stow_dotfiles --simulate || die "Dotfile conflicts found. Back up and move the conflicting files, then rerun."
+  mkdir -p "$INSTALL_HOME/.local/bin"
+  export PATH="$INSTALL_HOME/.local/bin:$PATH"
   install_neovim
-
-  install_oh_my_zsh
-  backup_file_once "${HOME}/.zshrc"
+  install_tree_sitter
+  clone_if_missing https://github.com/ohmyzsh/ohmyzsh.git "$INSTALL_HOME/.oh-my-zsh"
   install_zsh_plugins
-
   install_fzf
-  install_tpm
-
+  clone_if_missing https://github.com/tmux-plugins/tpm "$INSTALL_HOME/.tmux/plugins/tpm"
   install_nerd_fonts
-
   stow_dotfiles
-
   change_shell_to_zsh
-
-  msg "Installation complete! Log saved to $LOG_FILE."
+  msg "Installation complete. Restart your shell. Log: $LOG_FILE"
 }
 
-main "$@"
-
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  set -euo pipefail
+  main "$@"
+fi
