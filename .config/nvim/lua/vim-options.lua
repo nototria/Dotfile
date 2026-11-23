@@ -3,18 +3,22 @@ vim.opt.softtabstop = 4
 vim.opt.shiftwidth = 4
 vim.opt.expandtab = true
 vim.opt.number = true
+vim.opt.relativenumber = true
 vim.opt.numberwidth = 4
-vim.opt.signcolumn = "yes"
+vim.opt.signcolumn = "number"
 
--- The dashboard hides its window-local sign column. Restore it when that
--- window is reused for a normal file buffer.
+-- The dashboard hides window-local columns. Restore them when that window is
+-- reused for a normal file buffer, and place diagnostic signs in the number
+-- column so they replace only the affected line numbers.
 vim.api.nvim_create_autocmd("BufEnter", {
     callback = function()
         if vim.bo.buftype == "" then
-            vim.wo.signcolumn = "yes"
+            vim.wo.number = true
+            vim.wo.relativenumber = true
+            vim.wo.signcolumn = "number"
         end
     end,
-    desc = "Show diagnostic signs in file buffers",
+    desc = "Restore line numbers and merged diagnostic signs",
 })
 
 vim.g.mapleader = " "
