@@ -57,7 +57,12 @@ return {
                 },
                 init_options = {
                     clangdFileStatus = true,
-                    fallbackFlags = { "-Wall", "-Wextra" },
+                    fallbackFlags = {
+                        "-Wall",
+                        "-Wextra",
+                        "-Wno-unused-variable",
+                        "-Wno-unused-parameter",
+                    },
                 },
             })
 
