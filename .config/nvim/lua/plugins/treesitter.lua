@@ -5,8 +5,6 @@ return {
   {
     "nvim-treesitter/nvim-treesitter",
     branch = "main",
-    -- Upstream now requires 0.12; keep the last 0.11-compatible revision.
-    commit = vim.fn.has("nvim-0.12") == 0 and "f873ec2955098fc4b7c3abfe891bdd49fa7947e2" or nil,
     lazy = false,
     build = ":TSUpdate",
     config = function()
