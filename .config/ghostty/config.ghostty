@@ -53,7 +53,8 @@ copy-on-select = clipboard
 clipboard-read = ask
 clipboard-write = allow
 clipboard-paste-protection = true
-keybind = super+c=copy_to_clipboard:plain
+# Pass Cmd+C through when a fullscreen app such as Codex owns the selection.
+keybind = performable:super+c=copy_to_clipboard:plain
 keybind = super+shift+m=toggle_mouse_reporting
 
 # Send standard shell editing keys over SSH and through tmux.
