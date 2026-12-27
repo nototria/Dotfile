@@ -5,11 +5,29 @@ return {
         { "<leader>dc", function() require("dap").continue() end, desc = "Start or continue debugging" },
         { "<leader>do", function() require("dap").step_over() end, desc = "Step over" },
         { "<leader>di", function() require("dap").step_into() end, desc = "Step into" },
-        { "<leader>dr", function() require("dap").repl.toggle() end, desc = "Toggle debug REPL" },
+        {
+            "<leader>dr",
+            function()
+                require("dap").repl.toggle()
+                for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+                    local buf = vim.api.nvim_win_get_buf(win)
+                    if vim.bo[buf].filetype == "dap-repl" then
+                        vim.api.nvim_set_current_win(win)
+                        vim.cmd("startinsert!")
+                        return
+                    end
+                end
+            end,
+            desc = "Toggle debug REPL",
+        },
+        { "<leader>dv", desc = "Toggle debug variables" },
         { "<leader>dq", function() require("dap").terminate() end, desc = "End debug session" },
     },
     config = function()
         local dap = require("dap")
+        local widgets = require("dap.ui.widgets")
+        local variables = widgets.sidebar(widgets.scopes)
+        vim.keymap.set("n", "<leader>dv", variables.toggle, { desc = "Toggle debug variables" })
         local adapter = vim.fn.exepath("lldb-dap")
         if adapter == "" and vim.fn.has("mac") == 1 then
             adapter = vim.trim(vim.fn.system({ "xcrun", "--find", "lldb-dap" }))
