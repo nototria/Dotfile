@@ -19,10 +19,16 @@ the runtime check fails. Older Neovim directories in `~/.local/opt/nvim.*` are
 retained for rollback. Official binaries require a compatible OS runtime;
 unsupported systems fail the runtime check before replacement.
 
-The installer sets up fish, fzf, zoxide, tmux's plugin manager, JetBrains Mono
+The installer sets up fish, fzf, zoxide, tmux and its plugins, JetBrains Mono
 and Meslo Nerd Fonts, and compiler dependencies for Tree-sitter. Neovim installs
-its editor plugins on first launch. On macOS, the installer also installs
-Ghostty through Homebrew if needed. Linux servers need no graphical terminal.
+its editor plugins on first launch. Fish puts `~/.local/bin` first in `PATH`.
+macOS uses Homebrew for fzf and Ghostty. On Linux, the installer reuses fzf
+if it supports `fzf --fish`. Otherwise it installs fzf in `~/.fzf`.
+
+tmux uses `tmux-256color` when available and falls back to `screen-256color`.
+Continuum saves the session layout every 15 minutes while a client is attached.
+It restores the last layout when a new tmux server starts. Press `Ctrl+B` then
+`Ctrl+S` to save manually, or `Ctrl+B` then `Ctrl+R` to restore.
 
 Stow links `.tmux.conf` and the fish, Ghostty, Neovim and Alacritty configuration.
 New installations link individual files, keeping `~/.config` a real directory.

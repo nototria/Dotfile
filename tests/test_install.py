@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import tarfile
@@ -144,8 +145,10 @@ class InstallerTests(unittest.TestCase):
                 self.nvim_archive(exit_code=1 if failure == "runtime" else 0,
                                   corrupt=failure == "archive")
                 download = 'return 22' if failure == "download" else 'cp "$TEST_ROOT/nvim.tar.gz" "$4"'
-                self.run_bash('PLATFORM=linux; CPU=x86_64\n'
-                              f'download_release_asset() {{ {download}; }}\ninstall_neovim', success=False)
+                result = self.run_bash('PLATFORM=linux; CPU=x86_64\n'
+                                       f'download_release_asset() {{ {download}; }}\ninstall_neovim', success=False)
+                if failure == "download":
+                    self.assertEqual(result.returncode, 22, result.stderr)
                 self.assertEqual(original.read_text(), "original binary")
                 self.assertEqual(list((self.target / ".local/opt").iterdir()), [])
 
@@ -243,9 +246,30 @@ class InstallerTests(unittest.TestCase):
         fzf.parent.mkdir()
         fzf.write_text('#!/bin/sh\necho "$*"\n')
         fzf.chmod(0o755)
-        result = self.run_bash('clone_if_missing() { :; }\ninstall_fzf')
+        result = self.run_bash('OS=Linux\nhave() { return 1; }\nclone_if_missing() { :; }\ninstall_fzf')
         self.assertEqual(result.stdout.strip(), "--bin")
         self.run_bash('OS=Linux\nbrew() { return 42; }\ninstall_ghostty')
+
+    def test_fzf_reuses_homebrew_and_compatible_linux_installs(self):
+        mocks = ('clone_if_missing() { exit 1; }\n'
+                 'install_package() { echo "$1"; }\n')
+        result = self.run_bash(mocks + 'OS=Darwin\ninstall_fzf')
+        self.assertEqual(result.stdout.strip(), "fzf")
+        self.run_bash(mocks + 'OS=Linux\nfzf() { [[ "$1" == --fish ]]; }\ninstall_fzf')
+        self.assertFalse((self.target / ".fzf").exists())
+
+    def test_tmux_installer_matches_config_and_skips_existing_plugins(self):
+        plugins = [shlex.split(line)[3] for line in (REPO / ".tmux.conf").read_text().splitlines()
+                   if line.startswith("set -g @plugin ")]
+        self.assertIn("tmux-plugins/tmux-resurrect", plugins)
+        self.assertEqual(plugins[-1], "tmux-plugins/tmux-continuum")
+        self.run_bash('git() { [[ "$1" == clone ]] || return 1\n'
+                      '    mkdir -p "$5/.git"\n    echo "$4" >> "$TEST_ROOT/clones"\n}\n'
+                      'tmux() { exit 1; }\ninstall_tmux_plugins\ninstall_tmux_plugins')
+        self.assertCountEqual((self.root / "clones").read_text().splitlines(),
+                              [f"https://github.com/{name}.git" for name in plugins])
+        for name in plugins:
+            self.assertTrue((self.target / ".tmux/plugins" / Path(name).name / ".git").is_dir())
 
     @unittest.skipUnless(shutil.which("fish"), "requires fish")
     def test_fish_preserves_tool_paths_and_stays_quiet_in_scripts(self):
@@ -263,9 +287,28 @@ class InstallerTests(unittest.TestCase):
             end
             test "$LD_LIBRARY_PATH" = "$HOME/cuda/lib64:/other/lib"; or exit 3
             test "$PERL5LIB" = "$HOME/perl5/lib/perl5:/other/perl"; or exit 4
+            test "$PATH[1]" = "$HOME/.local/bin"; or exit 5
         """], env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout + result.stderr, "")
+
+    @unittest.skipUnless(shutil.which("fish"), "requires fish")
+    def test_fish_reorders_inherited_paths_on_reload(self):
+        for name in (".fzf/bin/fzf", "brew/bin/fzf", ".local/bin/nvim", "brew/bin/nvim"):
+            tool = self.target / name
+            tool.parent.mkdir(parents=True, exist_ok=True)
+            tool.touch(mode=0o755)
+        env = dict(self.env, HOME=str(self.target), HOMEBREW_PREFIX=str(self.target / "brew"),
+                   FISH_CONFIG=str(REPO / ".config/fish/config.fish"))
+        result = subprocess.run(["fish", "--no-config", "-c", """
+            set -gx PATH "$HOME/.fzf/bin" "$HOMEBREW_PREFIX/bin" $PATH "$HOME/.local/bin"
+            source "$FISH_CONFIG"
+            source "$FISH_CONFIG"
+            test (command -s nvim) = "$HOME/.local/bin/nvim"; or exit 1
+            test (command -s fzf) = "$HOMEBREW_PREFIX/bin/fzf"; or exit 2
+            test (count (string match -- "$HOME/.local/bin" $PATH)) -eq 1; or exit 3
+        """], env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     @unittest.skipUnless(shutil.which("fish"), "requires fish")
     def test_remote_copy_forwards_multiline_utf8_as_one_osc52_sequence(self):

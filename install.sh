@@ -143,7 +143,9 @@ download_release_asset() {
 }
 
 install_neovim() (
-  local asset="nvim-$PLATFORM-$CPU" staging link
+  # Bash 3.2 drops function locals before running the subshell's EXIT trap.
+  # Keep cleanup paths in this subshell's scope, isolated from the caller.
+  local asset="nvim-$PLATFORM-$CPU"
   mkdir -p "$INSTALL_HOME/.local/bin" "$INSTALL_HOME/.local/opt"
   [[ ! -d "$INSTALL_HOME/.local/bin/nvim" ]] || die "$INSTALL_HOME/.local/bin/nvim is a directory. Move it before installing."
   staging="$(mktemp -d "$INSTALL_HOME/.local/opt/nvim.XXXXXX")"
@@ -162,7 +164,7 @@ install_neovim() (
 )
 
 install_tree_sitter() (
-  local staging tree_cpu="$CPU"
+  local tree_cpu="$CPU"
   [[ "$tree_cpu" != x86_64 ]] || tree_cpu=x64
   staging="$(mktemp -d "$INSTALL_HOME/.local/bin/.tree-sitter.XXXXXX")"
   trap 'rm -rf -- "$staging"' EXIT
@@ -195,9 +197,28 @@ install_ghostty() {
 }
 
 install_fzf() {
+  if [[ "$OS" == Darwin ]]; then
+    install_package fzf
+    return
+  fi
+  if have fzf && fzf --fish >/dev/null 2>&1; then
+    msg "Using existing fzf with fish bindings."
+    return
+  fi
   clone_if_missing https://github.com/junegunn/fzf.git "$INSTALL_HOME/.fzf"
   # The Fish config loads the bindings. Don't let fzf generate a competing config.
   "$INSTALL_HOME/.fzf/install" --bin
+}
+
+install_tmux_plugins() {
+  local plugin dir="$INSTALL_HOME/.tmux/plugins"
+  mkdir -p "$dir"
+  [[ -w "$dir" ]] || die "Cannot install tmux plugins. Check ownership of $dir."
+  # Install on headless machines without starting a server or restoring sessions.
+  for plugin in tmux-plugins/tpm tmux-plugins/tmux-resurrect nordtheme/tmux \
+                christoomey/vim-tmux-navigator tmux-plugins/tmux-continuum; do
+    clone_if_missing "https://github.com/$plugin.git" "$dir/${plugin##*/}"
+  done
 }
 
 install_nerd_fonts() {
@@ -270,7 +291,7 @@ main() {
   install_neovim
   install_tree_sitter
   install_fzf
-  clone_if_missing https://github.com/tmux-plugins/tpm "$INSTALL_HOME/.tmux/plugins/tpm"
+  install_tmux_plugins
   install_nerd_fonts
   stow_dotfiles
   change_shell_to_fish

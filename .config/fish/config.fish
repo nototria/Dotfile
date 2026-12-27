@@ -11,8 +11,14 @@ if status is-login; or not set -q HOMEBREW_PREFIX
     end
 end
 
-fish_add_path --path --move /opt/iverilog-12/bin "$HOME/.fzf/bin"
-fish_add_path --path --append "$HOME/.local/bin" /opt/nvim-linux-x86_64/bin \
+# Prefer Homebrew over an inherited standalone fzf on Macs.
+if set -q HOMEBREW_PREFIX; and test -x "$HOMEBREW_PREFIX/bin/fzf"
+    fish_add_path --path --append --move "$HOME/.fzf/bin"
+else
+    fish_add_path --path --move "$HOME/.fzf/bin"
+end
+fish_add_path --path --move "$HOME/.local/bin" /opt/iverilog-12/bin
+fish_add_path --path --append /opt/nvim-linux-x86_64/bin \
     "$HOME/riscv/riscv-gnu-toolchain" /opt/riscv/bin "$HOME/perl5/bin"
 
 if test -d "$HOME/perl5"
