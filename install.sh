@@ -187,19 +187,17 @@ clone_if_missing() {
   fi
 }
 
-install_zsh_plugins() {
-  local plugin name plugin_list="$DOTFILES_DIR/zplugin_requirement.txt"
-  [[ -f "$plugin_list" ]] || die "Missing $plugin_list"
-  while IFS= read -r plugin; do
-    name="${plugin##*/}"
-    name="${name%.git}"
-    clone_if_missing "$plugin" "${ZSH_CUSTOM:-$INSTALL_HOME/.oh-my-zsh/custom}/plugins/$name"
-  done < <(read_list "$plugin_list")
+install_ghostty() {
+  # Linux installations include headless SSH servers.
+  [[ "$OS" == Darwin ]] || return 0
+  [[ ! -d /Applications/Ghostty.app && ! -d "$INSTALL_HOME/Applications/Ghostty.app" ]] || return 0
+  brew install --cask ghostty
 }
 
 install_fzf() {
   clone_if_missing https://github.com/junegunn/fzf.git "$INSTALL_HOME/.fzf"
-  "$INSTALL_HOME/.fzf/install" --key-bindings --completion --no-update-rc --no-bash --no-fish
+  # The Fish config loads the bindings. Don't let fzf generate a competing config.
+  "$INSTALL_HOME/.fzf/install" --bin
 }
 
 install_nerd_fonts() {
@@ -228,10 +226,10 @@ stow_dotfiles() {
   stow --dir="$DOTFILES_DIR" --target="$INSTALL_HOME" --no-folding "$@" --stow .
 }
 
-change_shell_to_zsh() {
+change_shell_to_fish() {
   [[ "${CHANGE_SHELL:-0}" == 1 ]] || return 0
   local shell_path username current_shell
-  shell_path="$(command -v zsh)"
+  shell_path="$(command -v fish)"
   username="$(id -un)"
   if [[ "$OS" == Linux ]]; then
     current_shell="$(getent passwd "$username" | cut -d: -f7)"
@@ -239,7 +237,13 @@ change_shell_to_zsh() {
     current_shell="$(dscl . -read "/Users/$username" UserShell | awk '{print $2}')"
   fi
   [[ "$current_shell" != "$shell_path" ]] || return 0
-  grep -Fxq "$shell_path" /etc/shells || die "$shell_path must be registered in /etc/shells before running chsh."
+  if ! grep -Fxq "$shell_path" /etc/shells; then
+    case "$shell_path" in
+      /usr/bin/fish|/bin/fish|/usr/local/bin/fish|/opt/homebrew/bin/fish)
+        printf '%s\n' "$shell_path" | run_as_root tee -a /etc/shells >/dev/null ;;
+      *) die "$shell_path must be registered in /etc/shells before running chsh." ;;
+    esac
+  fi
   chsh -s "$shell_path" "$username"
 }
 
@@ -260,17 +264,16 @@ main() {
   setup_package_manager
   ensure_dependencies
   stow_dotfiles --simulate || die "Dotfile conflicts found. Back up and move the conflicting files, then rerun."
+  install_ghostty
   mkdir -p "$INSTALL_HOME/.local/bin"
   export PATH="$INSTALL_HOME/.local/bin:$PATH"
   install_neovim
   install_tree_sitter
-  clone_if_missing https://github.com/ohmyzsh/ohmyzsh.git "$INSTALL_HOME/.oh-my-zsh"
-  install_zsh_plugins
   install_fzf
   clone_if_missing https://github.com/tmux-plugins/tpm "$INSTALL_HOME/.tmux/plugins/tpm"
   install_nerd_fonts
   stow_dotfiles
-  change_shell_to_zsh
+  change_shell_to_fish
   msg "Installation complete. Restart your shell. Log: $LOG_FILE"
 }
 

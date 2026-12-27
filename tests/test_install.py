@@ -1,3 +1,4 @@
+import base64
 import gzip
 import hashlib
 import io
@@ -63,6 +64,9 @@ class InstallerTests(unittest.TestCase):
         checkout.mkdir()
         shutil.copy(REPO / ".stow-local-ignore", checkout)
         for file in (".zshrc", ".tmux.conf", ".config/nvim/init.lua",
+                     ".config/fish/config.fish", ".config/fish/functions/fish_prompt.fish",
+                     ".config/fish/fish_variables", ".config/ghostty/config.ghostty",
+                     ".config/ghostty/state", ".config/.DS_Store", "cleanup.sh",
                      ".config/alacritty/alacritty.toml", ".config/nvim/lazy-lock.json",
                      ".config/private/state", ".git/config", ".agents/local",
                      "README.md", "install.sh", "tests/test_install.py"):
@@ -193,10 +197,12 @@ class InstallerTests(unittest.TestCase):
         self.checkout()
         code = 'DOTFILES_DIR="$INSTALL_HOME/Dotfiles with spaces"\nstow_dotfiles'
         self.run_bash(code)
-        self.assertTrue((self.target / ".zshrc").is_symlink())
-        self.assertTrue((self.target / ".config/nvim/init.lua").is_symlink())
+        for name in (".tmux.conf", ".config/nvim/init.lua", ".config/fish/config.fish",
+                     ".config/fish/functions/fish_prompt.fish", ".config/ghostty/config.ghostty"):
+            self.assertTrue((self.target / name).is_symlink(), name)
         self.assertFalse((self.target / ".config").is_symlink())
-        for name in (".config/private", ".config/nvim/lazy-lock.json", ".git", ".agents", "README.md", "tests"):
+        for name in (".config/private", ".config/nvim/lazy-lock.json", ".git", ".agents", "README.md", "tests",
+                     ".zshrc", ".config/fish/fish_variables", ".config/ghostty/state", ".config/.DS_Store", "cleanup.sh"):
             self.assertFalse((self.target / name).exists(), name)
         local_data = self.target / ".config/other/state"
         local_data.parent.mkdir()
@@ -220,12 +226,179 @@ class InstallerTests(unittest.TestCase):
 
     def test_stow_conflict_leaves_existing_files_untouched(self):
         self.checkout()
-        existing = self.target / ".zshrc"
+        existing = self.target / ".config/fish/config.fish"
+        existing.parent.mkdir(parents=True)
         existing.write_text("existing config")
         self.run_bash('DOTFILES_DIR="$INSTALL_HOME/Dotfiles with spaces"\n'
                       'stow_dotfiles --simulate', success=False)
         self.assertEqual(existing.read_text(), "existing config")
         self.assertFalse((self.target / ".tmux.conf").exists())
+
+    def test_installer_uses_fish_and_does_not_generate_shell_startup_files(self):
+        packages = (REPO / "requirements.txt").read_text().splitlines()
+        self.assertIn("fish", packages)
+        self.assertIn("zoxide", packages)
+        self.assertNotIn("zsh", packages)
+        fzf = self.target / ".fzf/install"
+        fzf.parent.mkdir()
+        fzf.write_text('#!/bin/sh\necho "$*"\n')
+        fzf.chmod(0o755)
+        result = self.run_bash('clone_if_missing() { :; }\ninstall_fzf')
+        self.assertEqual(result.stdout.strip(), "--bin")
+        self.run_bash('OS=Linux\nbrew() { return 42; }\ninstall_ghostty')
+
+    @unittest.skipUnless(shutil.which("fish"), "requires fish")
+    def test_fish_preserves_tool_paths_and_stays_quiet_in_scripts(self):
+        for name in (".fzf/bin", ".local/bin", "perl5/bin", "cuda/bin", "riscv/riscv-gnu-toolchain"):
+            (self.target / name).mkdir(parents=True)
+        self.run_bash("stow_dotfiles")
+        env = dict(self.env, HOME=str(self.target), XDG_CONFIG_HOME=str(self.target / ".config"),
+                   XDG_DATA_HOME=str(self.target / ".local/share"), XDG_CACHE_HOME=str(self.target / ".cache"),
+                   CUDA_HOME=str(self.target / "cuda"), LD_LIBRARY_PATH="/other/lib", PERL5LIB="/other/perl")
+        result = subprocess.run(["fish", "-c", """
+            source "$HOME/.config/fish/config.fish"
+            test "$EDITOR" = nvim; and test "$VISUAL" = nvim; or exit 1
+            for dir in .fzf/bin .local/bin perl5/bin cuda/bin riscv/riscv-gnu-toolchain
+                contains -- "$HOME/$dir" $PATH; or exit 2
+            end
+            test "$LD_LIBRARY_PATH" = "$HOME/cuda/lib64:/other/lib"; or exit 3
+            test "$PERL5LIB" = "$HOME/perl5/lib/perl5:/other/perl"; or exit 4
+        """], env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout + result.stderr, "")
+
+    @unittest.skipUnless(shutil.which("fish"), "requires fish")
+    def test_remote_copy_forwards_multiline_utf8_as_one_osc52_sequence(self):
+        # Capture an artificial terminal's output without accessing the real clipboard.
+        payload = ("first line\n第二行\n" * 10).encode()
+        env = dict(self.env, HOME=str(self.target), SSH_CONNECTION="test",
+                   COPY_FUNCTION=str(REPO / ".config/fish/functions/copy.fish"))
+        (self.target / "input").write_bytes(payload)
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        result = subprocess.run(
+            ["fish", "--no-config", "-c", 'source "$COPY_FUNCTION"; cat "$HOME/input" | copy'],
+            env=env, stdin=slave, stdout=slave, stderr=subprocess.PIPE, timeout=5,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        os.set_blocking(master, False)
+        self.assertEqual(os.read(master, 4096), b"\x1b]52;c;" + base64.b64encode(payload) + b"\x07")
+
+    def test_login_shell_is_opt_in_and_skips_an_existing_fish_login(self):
+        mocks = (
+            'OS=Linux\ncommand() { [[ "$*" == "-v fish" ]]; echo /usr/bin/fish; }\n'
+            'getent() { echo "name:x:1:1::/home/name:$current"; }\n'
+            'chsh() { echo "$*"; }\n'
+            'run_as_root() { echo "unexpected privilege request" >&2; return 1; }\n'
+            'grep() { [[ "$*" == "-Fxq /usr/bin/fish /etc/shells" ]]; }\n'
+        )
+        result = self.run_bash(mocks + 'current=/bin/sh\nCHANGE_SHELL=0 change_shell_to_fish\n'
+                               'current=/usr/bin/fish\nCHANGE_SHELL=1 change_shell_to_fish')
+        self.assertEqual(result.stdout, "")
+        result = self.run_bash(mocks + 'current=/bin/sh\nCHANGE_SHELL=1 change_shell_to_fish')
+        self.assertEqual(result.stdout.strip(), "-s /usr/bin/fish " + subprocess.check_output(
+            ["id", "-un"], text=True).strip())
+
+    def run_cleanup(self, *args):
+        return subprocess.run(
+            ["bash", str(REPO / "cleanup.sh"), *args], text=True, capture_output=True, check=True,
+            env=dict(self.env, HOME=str(self.target), DOTFILES_DIR=str(self.target / "Dotfiles with spaces"),
+                     XDG_STATE_HOME=str(self.target / ".local/state")),
+        )
+
+    def test_cleanup_previews_then_archives_and_is_repeatable(self):
+        checkout = self.checkout()
+        rc = self.target / ".zshrc"
+        rc.symlink_to(Path(checkout.name) / ".zshrc")
+        omz = self.target / ".oh-my-zsh"
+        subprocess.run(["git", "init", "-q", str(omz)], check=True)
+        subprocess.run(["git", "-C", str(omz), "remote", "add", "origin",
+                        "https://github.com/ohmyzsh/ohmyzsh.git"], check=True)
+        (omz / "oh-my-zsh.sh").touch()
+        (omz / "custom").mkdir()
+        (omz / "custom/plugin").write_text("user customization")
+        (self.target / ".fzf.zsh").write_text("# Setup fzf\n")
+        (self.target / ".zcompdump-host-5.9").write_text("#files: 123\n")
+        (self.target / ".zcompdump-host-5.9.zwc").touch()
+        keep = (".zsh_history", ".zprofile", ".zshrc.bak", ".fzf/bin/fzf",
+                ".config/fish/config.fish", ".zcompdump-not-a-cache")
+        for name in keep:
+            file = self.target / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text("keep")
+        preview = self.run_cleanup().stdout
+        self.assertIn("Would archive", preview)
+        self.assertTrue(rc.is_symlink())
+        self.assertTrue(omz.exists())
+        backups = self.target / ".local/state/dotfiles"
+        self.assertFalse(backups.exists())
+        self.run_cleanup("--apply")
+        backup, = backups.iterdir()
+        self.assertEqual(backup.stat().st_mode & 0o777, 0o700)
+        self.assertFalse(rc.is_symlink())
+        self.assertTrue((backup / ".zshrc").is_symlink())
+        self.assertTrue((checkout / ".zshrc").exists())
+        self.assertEqual((backup / ".oh-my-zsh/custom/plugin").read_text(), "user customization")
+        for name in (".fzf.zsh", ".zcompdump-host-5.9", ".zcompdump-host-5.9.zwc"):
+            self.assertTrue((backup / name).exists())
+        for name in keep:
+            self.assertEqual((self.target / name).read_text(), "keep")
+        self.run_cleanup("--apply")
+        self.assertEqual(list(backups.iterdir()), [backup])
+
+    def test_cleanup_leaves_unmanaged_startup_files_and_symlinks_alone(self):
+        self.checkout()
+        rc = self.target / ".zshrc"
+        rc.write_text("unrelated")
+        (self.target / ".fzf.zsh").write_text("# Setup fzf\n")
+        self.run_cleanup("--apply")
+        self.assertEqual(rc.read_text(), "unrelated")
+        rc.unlink()
+        rc.symlink_to("another checkout/.zshrc")
+        self.run_cleanup("--apply")
+        self.assertTrue(rc.is_symlink())
+        self.assertTrue((self.target / ".fzf.zsh").exists())
+
+    def test_cleanup_handles_stale_stow_links_after_checkout_update(self):
+        checkout = self.checkout()
+        (checkout / ".zshrc").unlink()
+        rc = self.target / ".zshrc"
+        for target in (Path(checkout.name) / ".zshrc", checkout / ".zshrc"):
+            with self.subTest(target=target):
+                rc.symlink_to(target)
+                self.assertIn("Would archive", self.run_cleanup().stdout)
+                self.assertTrue(rc.is_symlink())
+                self.run_cleanup("--apply")
+                self.assertFalse(rc.is_symlink())
+        rc.symlink_to(checkout / ".other")
+        self.run_cleanup("--apply")
+        self.assertTrue(rc.is_symlink())
+
+    def test_cleanup_compares_copied_zshrc_with_git_after_deletion(self):
+        checkout = self.checkout()
+        def git(*args):
+            subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                            "-c", "commit.gpgSign=false", "-C", str(checkout), *args], check=True)
+
+        # The checkout fixture includes a placeholder in place of a Git config.
+        (checkout / ".git/config").unlink()
+        git("init", "-q")
+        git("add", ".zshrc")
+        git("commit", "-qm", "Add shell config")
+        rc = self.target / ".zshrc"
+        shutil.copy(checkout / ".zshrc", rc)
+        original = rc.read_text()
+        (checkout / ".zshrc").unlink()
+        git("commit", "-qam", "Retire shell config")
+        rc.write_text(original + " user changes")
+        self.run_cleanup("--apply")
+        self.assertEqual(rc.read_text(), original + " user changes")
+        rc.write_text(original)
+        self.run_cleanup("--apply")
+        self.assertFalse(rc.exists())
+        backup, = (self.target / ".local/state/dotfiles").iterdir()
+        self.assertEqual((backup / ".zshrc").read_text(), original)
 
     def test_fonts_use_platform_directory_and_skip_completed_installs(self):
         with zipfile.ZipFile(self.root / "font.zip", "w") as archive:

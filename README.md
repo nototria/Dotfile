@@ -19,11 +19,12 @@ the runtime check fails. Older Neovim directories in `~/.local/opt/nvim.*` are
 retained for rollback. Official binaries require a compatible OS runtime;
 unsupported systems fail the runtime check before replacement.
 
-The installer also sets up Oh My Zsh, Zsh plugins, fzf, tmux's plugin manager,
-JetBrains Mono and Meslo Nerd Fonts, and compiler dependencies for Tree-sitter.
-Neovim installs its editor plugins on first launch.
+The installer sets up fish, fzf, zoxide, tmux's plugin manager, JetBrains Mono
+and Meslo Nerd Fonts, and compiler dependencies for Tree-sitter. Neovim installs
+its editor plugins on first launch. On macOS, the installer also installs
+Ghostty through Homebrew if needed. Linux servers need no graphical terminal.
 
-Stow links `.zshrc`, `.tmux.conf`, and the Neovim and Alacritty configuration.
+Stow links `.tmux.conf` and the fish, Ghostty, Neovim and Alacritty configuration.
 New installations link individual files, keeping `~/.config` a real directory.
 Existing directory symlinks are preserved. Other application data, repository
 metadata, and installer files are excluded by `.stow-local-ignore`.
@@ -39,16 +40,18 @@ Optional environment variables:
 | `TREE_SITTER_VERSION` | `latest` | Tree-sitter CLI release tag |
 | `DOTFILES_DIR` | Script directory | Checkout to link |
 | `LOG_FILE` | `~/install.log` | Append installation output |
-| `CHANGE_SHELL` | `0` | Set to `1` to run `chsh` after installation |
+| `CHANGE_SHELL` | `0` | Set to `1` to make fish the account login shell |
 
 Pinned releases must provide GitHub asset SHA-256 digests. Downloads require
-access to GitHub and its release API. If changing the default shell, the selected
-Zsh executable must already be listed in `/etc/shells`.
+access to GitHub and its release API. Ghostty starts fish directly. With
+`CHANGE_SHELL=1`, the installer registers fish in `/etc/shells` if needed and
+runs `chsh`. This can require administrator access and account authentication.
 
-Run offline installer regression checks with Python 3, Bash, GNU Stow, and jq:
+Run offline checks with Python 3, Bash, fish, Git, GNU Stow and jq.
 
 ```sh
 python3 -m unittest discover -s tests -v
 bash -n install.sh
-zsh -n .zshrc
+bash -n cleanup.sh
+for file in .config/fish/config.fish .config/fish/functions/*.fish; do fish -n "$file"; done
 ```

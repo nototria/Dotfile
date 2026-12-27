@@ -1,5 +1,8 @@
-^/(?!\.zshrc$|\.tmux\.conf$|\.config(?:/|$)).+
-^/\.config/(?!nvim(?:/|$)|alacritty(?:/|$)).+
+^/(?!\.tmux\.conf$|\.config(?:/|$)).+
+^/\.config/(?!(?:nvim|alacritty|fish|ghostty)(?:/|$)).+
+^/\.config/fish/(?!config\.fish$|functions(?:/|$)).+
+^/\.config/ghostty/(?!config\.ghostty$).+
+\.DS_Store
 lazy-lock\.json
 .*\.bak
 .*\.sw[op]
